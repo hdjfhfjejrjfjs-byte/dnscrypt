@@ -1,6 +1,7 @@
 package dnscrypt
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/binary"
 	"fmt"
@@ -15,10 +16,40 @@ import (
 	"github.com/miekg/dns"
 )
 
+type DNSClient struct {
+	Client      *dns.Client
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (c *DNSClient) Exchange(m *dns.Msg, address string) (r *dns.Msg, rtt time.Duration, err error) {
+	var conn net.Conn
+	network := c.Client.Net
+	if network == "" {
+		network = "udp"
+	}
+	if c.DialContext != nil {
+		conn, err = c.DialContext(context.Background(), network, address)
+	} else {
+		conn, err = net.Dial(network, address)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.Client.Timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(c.Client.Timeout))
+	}
+	co := new(dns.Conn)
+	co.Conn = conn
+	co.UDPSize = c.Client.UDPSize
+	defer co.Close()
+	return c.Client.ExchangeWithConn(m, co)
+}
+
 // Client is a DNSCrypt resolver client
 type Client struct {
-	Net     string        // protocol (can be "udp" or "tcp", by default - "udp")
-	Timeout time.Duration // read/write timeout
+	Net         string        // protocol (can be "udp" or "tcp", by default - "udp")
+	Timeout     time.Duration // read/write timeout
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// Logger is a logger instance for Client. If not set, slog.Default() will
 	// be used.
@@ -98,8 +129,12 @@ func (c *Client) Exchange(m *dns.Msg, resolverInfo *ResolverInfo) (resp *dns.Msg
 	if c.Net == "tcp" {
 		network = "tcp"
 	}
-
-	conn, err := net.Dial(network, resolverInfo.ServerAddress)
+	var conn net.Conn
+	if c.DialContext != nil {
+		conn, err = c.DialContext(context.Background(), network, resolverInfo.ServerAddress)
+	} else {
+		conn, err = net.Dial(network, resolverInfo.ServerAddress)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("dialing: %w", err)
 	}
@@ -237,7 +272,7 @@ func (c *Client) fetchCert(stamp dnsstamps.ServerStamp) (cert *Cert, err error) 
 	query := new(dns.Msg)
 	query.SetQuestion(providerName, dns.TypeTXT)
 	// use 1252 as a UDPSize for this client to make sure the buffer is not too small
-	client := dns.Client{Net: c.Net, UDPSize: uint16(1252), Timeout: c.Timeout}
+	client := DNSClient{&dns.Client{Net: c.Net, UDPSize: uint16(1252), Timeout: c.Timeout}, c.DialContext}
 	r, _, err := client.Exchange(query, stamp.ServerAddrStr)
 	if err != nil {
 		return nil, err
@@ -290,7 +325,6 @@ func (c *Client) parseCert(
 	if err != nil {
 		return nil, fmt.Errorf("unpacking txt record: %w", err)
 	}
-
 	cert = &Cert{}
 	err = cert.Deserialize(certBytes)
 	if err != nil {
