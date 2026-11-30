@@ -3,3 +3,6 @@
 coverage.txt
 build
 dnscrypt
+
+/target/
+Cargo.lock
